@@ -49,3 +49,7 @@ this repository. A test writes one folder per run under `results/<test>/runs/`, 
 | `results/derived/appendix-data.json` | Eviction policies and cache turnover | `appendix_figures.py` |
 
 The files of the single runs (settings, log, counters and KLD of each) are not here.
+
+## License
+
+MIT, see `LICENSE`. llama.cpp, which the patch applies to, is under the MIT license of the ggml authors.

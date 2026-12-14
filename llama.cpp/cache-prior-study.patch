@@ -1,0 +1,1742 @@
+diff --git a/ggml/src/gguf.cpp b/ggml/src/gguf.cpp
+index c80b68218..b852dceed 100644
+--- a/ggml/src/gguf.cpp
++++ b/ggml/src/gguf.cpp
+@@ -792,6 +792,10 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
+         ctx->size = 0;
+         for (size_t i = 0; i < ctx->info.size(); ++i) {
+             const gguf_tensor_info & ti = ctx->info[i];
++            // cache-prior study: accept an aligned gap before a tensor (files that page-align a large table)
++            if (ti.offset > ctx->size && ti.offset % ctx->alignment == 0) {
++                ctx->size = ti.offset;
++            }
+             if (ti.offset != ctx->size) {
+                 GGML_LOG_ERROR("%s: tensor '%s' has offset %" PRIu64 ", expected %zu\n",
+                     __func__, ti.t.name, ti.offset, ctx->size);
+diff --git a/include/llama-cps.h b/include/llama-cps.h
+new file mode 100644
+index 000000000..6dee1281f
+--- /dev/null
++++ b/include/llama-cps.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++// Cache-prior study (CPS): a virtual per-layer expert cache with cache-conditioned routing.
++// Research instrument, inert unless the environment variable LLAMA_CPS=1 is set.
++// Configuration is read from the environment once; see src/llama-cps.cpp.
++
++#include "llama.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++    LLAMA_API bool llama_cps_enabled(void);
++
++    // Start a new token stream. In every layer, the first n_prefill tokens of the stream use original routing
++    // (prefill) and later tokens are decode tokens. reset_cache drops residency, frequencies and clocks.
++    // Without a stream, a one-token ubatch is decode and a longer one is prefill.
++    LLAMA_API void llama_cps_begin_stream(int32_t n_prefill, bool reset_cache);
++
++    // Counters since start or the last reset, written as JSON
++    LLAMA_API void llama_cps_write_stats(const char * path);
++    LLAMA_API void llama_cps_reset_stats(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 97250c2e8..edc2cf604 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -29,6 +29,7 @@ set(LLAMA_CORE_SOURCES
+     llama-kv-cache-dsv4.cpp
+     llama-memory.cpp
+     llama-moe-cache.cpp
++    llama-cps.cpp
+     llama-memory-hybrid.cpp
+     llama-memory-hybrid-iswa.cpp
+     llama-memory-hybrid-idx.cpp
+diff --git a/src/llama-cps-internal.h b/src/llama-cps-internal.h
+new file mode 100644
+index 000000000..a4ce6ad2b
+--- /dev/null
++++ b/src/llama-cps-internal.h
+@@ -0,0 +1,16 @@
++#pragma once
++
++#include <cstdint>
++
++struct ggml_context;
++struct ggml_tensor;
++
++// true if the cache-prior study instrument is enabled (LLAMA_CPS=1)
++bool llama_cps_active();
++
++// replaces the top-k expert selection of layer il with the cache-conditioned selector
++// selection_probs: [n_expert, n_tokens] F32; returns [n_expert_used, n_tokens] I32
++// affinities, exp_probs_b: for routers that add a load-balancing bias to the scores (selection_probs = affinities
++// + exp_probs_b), the unbiased scores [n_expert, n_tokens] and the bias [n_expert]; both null otherwise
++ggml_tensor * llama_cps_build_select(ggml_context * ctx, ggml_tensor * selection_probs, ggml_tensor * affinities, ggml_tensor * exp_probs_b,
++        int64_t n_expert_used, int il, uint64_t bytes_per_expert);
+diff --git a/src/llama-cps-select.h b/src/llama-cps-select.h
+new file mode 100644
+index 000000000..13c8e6c93
+--- /dev/null
++++ b/src/llama-cps-select.h
+@@ -0,0 +1,154 @@
++#pragma once
++
++// Cache-prior study (CPS): cache-conditioned expert selection for one token.
++// Header-only and free of ggml so that it can be tested in isolation.
++//
++// Semantics follow MoEspresso's CPU reference selector (src/routing.rs, cpu_oracle):
++//   - the original top-k is chosen by score, larger ids win ties at the cutoff
++//   - the original routes are ranked by score, smaller ids first on ties; the first `protect` are protected
++//   - the bias applies only if an unprotected original route is not resident
++//   - biased key: +inf for protected routes, factor*p for resident experts, p otherwise; larger ids win ties
++//   - the selection is returned ordered by score, smaller ids first on ties
++// Contribution weights are not computed here: the caller gathers them from the original scores.
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <vector>
++
++struct cps_select_params {
++    float factor  = 1.0f; // multiplier of resident scores for ranking; INFINITY: resident experts outrank all others
++    int   protect = 2;    // strongest original routes that cannot be displaced
++};
++
++struct cps_select_result {
++    bool  biased           = false; // the cache-conditioned ranking was used
++    int   changed          = 0;     // selected experts outside the original top-k
++    float displaced_mass   = 0.0f;  // original scores of the dropped original routes
++    float substituted_mass = 0.0f;  // original scores of their replacements
++    float gap              = 0.0f;  // ranking key of the k-th choice minus that of the best rejected expert
++};
++
++struct cps_select_scratch {
++    std::vector<int32_t> ids;
++    std::vector<float>   keys;
++    std::vector<int32_t> orig;
++    std::vector<int32_t> sel;
++    std::vector<uint8_t> tier;
++};
++
++// p:        selection scores [n_expert]
++// resident: residency of each expert [n_expert]
++// out:      k selected ids
++// orig_out: k original ids (optional), same order convention as out
++// aff/lbias: for sigmoid routers with a load-balancing bias, the affinities and biases with p = aff + lbias
++//           (both null for routers whose selection score is the routing probability)
++static inline cps_select_result cps_select(
++        const float * p, const uint8_t * resident, int n_expert, int k, bool allow_bias,
++        const cps_select_params & prm, int32_t * out, int32_t * orig_out, cps_select_scratch & s,
++        const float * aff = nullptr, const float * lbias = nullptr) {
++    cps_select_result res;
++
++    s.ids.resize(n_expert);
++    for (int i = 0; i < n_expert; ++i) {
++        s.ids[i] = i;
++    }
++
++    // original top-k: larger ids survive an equal-score cutoff
++    const int n_cut = std::min(k + 1, n_expert);
++    std::partial_sort(s.ids.begin(), s.ids.begin() + n_cut, s.ids.end(), [p](int32_t a, int32_t b) {
++        return p[a] != p[b] ? p[a] > p[b] : a > b;
++    });
++    const float gap_orig = n_cut > k ? p[s.ids[k - 1]] - p[s.ids[k]] : INFINITY;
++
++    s.orig.assign(s.ids.begin(), s.ids.begin() + k);
++    std::sort(s.orig.begin(), s.orig.end(), [p](int32_t a, int32_t b) {
++        return p[a] != p[b] ? p[a] > p[b] : a < b;
++    });
++
++    const int protect = std::max(0, std::min(prm.protect, k));
++    bool bias = allow_bias && prm.factor > 1.0f;
++    if (bias) {
++        bias = false;
++        for (int r = protect; r < k; ++r) {
++            if (!resident[s.orig[r]]) {
++                bias = true;
++                break;
++            }
++        }
++    }
++
++    if (!bias) {
++        s.sel = s.orig;
++        res.gap = gap_orig;
++    } else {
++        res.biased = true;
++        s.keys.resize(n_expert);
++        const bool hard = std::isinf(prm.factor);
++        for (int i = 0; i < n_expert; ++i) {
++            s.ids[i] = i;
++        }
++        if (!aff) {
++            for (int i = 0; i < n_expert; ++i) {
++                s.keys[i] = resident[i] ? (hard ? 2.0f + p[i] : p[i] * prm.factor) : p[i];
++            }
++            for (int r = 0; r < protect; ++r) {
++                s.keys[s.orig[r]] = INFINITY;
++            }
++            const float * keys = s.keys.data();
++            std::partial_sort(s.ids.begin(), s.ids.begin() + n_cut, s.ids.end(), [keys](int32_t a, int32_t b) {
++                return keys[a] != keys[b] ? keys[a] > keys[b] : a > b;
++            });
++            res.gap = n_cut > k ? keys[s.ids[k - 1]] - keys[s.ids[k]] : INFINITY;
++        } else {
++            // sigmoid router with a load-balancing bias (p = aff + bias): the factor scales the affinity and the
++            // bias stays additive, key = factor*aff + bias for resident experts; hard preference ranks resident
++            // experts above all others, by affinity (the limit of factor*aff + bias)
++            s.tier.assign(n_expert, 0);
++            for (int i = 0; i < n_expert; ++i) {
++                if (!resident[i]) {
++                    s.keys[i] = p[i];
++                } else if (hard) {
++                    s.keys[i] = aff[i];
++                    s.tier[i] = 1;
++                } else {
++                    const float scaled = prm.factor * aff[i]; // separate statement: no fused multiply-add
++                    s.keys[i] = scaled + lbias[i];
++                }
++            }
++            for (int r = 0; r < protect; ++r) {
++                s.tier[s.orig[r]] = 2;
++            }
++            const float *   keys = s.keys.data();
++            const uint8_t * tier = s.tier.data();
++            std::partial_sort(s.ids.begin(), s.ids.begin() + n_cut, s.ids.end(), [keys, tier](int32_t a, int32_t b) {
++                return tier[a] != tier[b] ? tier[a] > tier[b] : keys[a] != keys[b] ? keys[a] > keys[b] : a > b;
++            });
++            res.gap = n_cut > k && tier[s.ids[k - 1]] == tier[s.ids[k]] ? keys[s.ids[k - 1]] - keys[s.ids[k]] : INFINITY;
++        }
++
++        s.sel.assign(s.ids.begin(), s.ids.begin() + k);
++        std::sort(s.sel.begin(), s.sel.end(), [p](int32_t a, int32_t b) {
++            return p[a] != p[b] ? p[a] > p[b] : a < b;
++        });
++
++        const float * w = aff ? aff : p; // gate weights come from the affinity, not the biased score
++        for (int32_t id : s.sel) {
++            if (std::find(s.orig.begin(), s.orig.end(), id) == s.orig.end()) {
++                ++res.changed;
++                res.substituted_mass += w[id];
++            }
++        }
++        for (int32_t id : s.orig) {
++            if (std::find(s.sel.begin(), s.sel.end(), id) == s.sel.end()) {
++                res.displaced_mass += w[id];
++            }
++        }
++    }
++
++    std::copy(s.sel.begin(), s.sel.end(), out);
++    if (orig_out) {
++        std::copy(s.orig.begin(), s.orig.end(), orig_out);
++    }
++    return res;
++}
+diff --git a/src/llama-cps.cpp b/src/llama-cps.cpp
+new file mode 100644
+index 000000000..37f9b7ffc
+--- /dev/null
++++ b/src/llama-cps.cpp
+@@ -0,0 +1,540 @@
++#include "llama-cps.h"
++#include "llama-cps-internal.h"
++#include "llama-cps-select.h"
++
++#include "llama-impl.h"
++
++#include "ggml.h"
++
++#include <cfloat>
++#include <cinttypes>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <set>
++#include <string>
++#include <vector>
++
++// Environment:
++//   LLAMA_CPS=1                 enable
++//   LLAMA_CPS_FACTOR=f          resident score multiplier for ranking (default 1: original routing), "inf" for hard preference
++//   LLAMA_CPS_PROTECT=j         strongest original routes that are always kept (default 2)
++//   LLAMA_CPS_LAMBDA=l          additive rule of Skliar et al. (arXiv:2412.00099, eq. 9) in place of LLAMA_CPS_FACTOR, for
++//                               softmax routers: a resident expert's routing logit gets l times the layer's logit range
++//                               (max - min), a running mean over every token the layer has routed, this one included.
++//                               On the routing probabilities that is the factor exp(l * mean range), per layer and token
++//   LLAMA_CPS_CAPACITY=c        expert slots per layer (default: all experts)
++//   LLAMA_CPS_POLICY=lfu|lru    eviction (default lfu: frequency halved every LLAMA_CPS_LFU_HALVE touches, ties by recency)
++//   LLAMA_CPS_LFU_HALVE=n       default 128
++//   LLAMA_CPS_SEED=cold|full    initial residency (default cold; full: experts 0..c-1 resident)
++//   LLAMA_CPS_SKIP_LAYERS=a,b   layers that keep original routing during decode
++//   LLAMA_CPS_TRACE=path        binary trace of every routed token (see cps_trace_record)
++//   LLAMA_CPS_TRACE_PROBS=1     also trace the selection scores of every routed token (for exact offline replay)
++//   LLAMA_CPS_STATS=path        counters written at exit
++
++namespace {
++
++enum cps_policy { CPS_LFU, CPS_LRU };
++
++struct cps_config {
++    bool              enabled  = false;
++    cps_select_params select;
++    bool              additive = false; // LLAMA_CPS_LAMBDA: the factor is exp(lambda * running mean logit range)
++    double            lambda   = 0.0;
++    int               capacity = -1;
++    cps_policy        policy   = CPS_LFU;
++    uint64_t          halve    = 128;
++    bool              seed_full = false;
++    std::set<int>     skip_layers;
++    std::string       trace_path;
++    bool              trace_probs = false;
++    std::string       stats_path;
++};
++
++struct cps_counters {
++    uint64_t tokens    = 0;
++    uint64_t accesses  = 0;
++    uint64_t hits      = 0;
++    uint64_t misses    = 0;
++    uint64_t bytes     = 0;
++    uint64_t biased    = 0; // tokens whose ranking was cache-conditioned
++    uint64_t changed   = 0; // selected experts outside the original top-k
++    double   displaced = 0; // original scores of dropped routes
++    double   substituted = 0;
++};
++
++struct cps_layer {
++    bool     init     = false;
++    int      n_expert = 0;
++    int      k        = 0;
++    int      capacity = 0;
++    uint64_t bytes_per_expert = 0;
++
++    std::vector<uint8_t>  resident;
++    std::vector<uint64_t> freq;     // per expert, kept across evictions
++    std::vector<uint64_t> last_use; // per expert, clock of the last touch
++    int      n_resident = 0;
++    uint64_t clock      = 0;
++    int64_t  ordinal    = 0;        // tokens of the current stream seen by this layer
++    double   range_sum  = 0.0;      // additive rule: logit ranges of every token routed so far, over all streams
++    uint64_t range_n    = 0;
++
++    cps_counters cnt[2]; // [0] prefill, [1] decode
++    cps_select_scratch scratch;
++    std::vector<int32_t> sel;
++    std::vector<int32_t> orig;
++};
++
++// trace record: fixed header followed by k selected and k original ids (int16, sorted by id)
++struct cps_trace_record {
++    int32_t layer;
++    int32_t stream;
++    int32_t ordinal;
++    uint8_t phase;
++    uint8_t biased;
++    uint8_t n_miss;
++    uint8_t pad;
++    float   gap;
++};
++
++struct cps_state {
++    cps_config cfg;
++    std::vector<cps_layer> layers;
++    int64_t n_prefill = -1; // -1: no stream, phase from ubatch size
++    int32_t stream    = 0;
++    FILE *  trace     = nullptr;
++    int     trace_k   = 0;
++    std::mutex mtx;
++};
++
++cps_state & cps() {
++    static cps_state s;
++    return s;
++}
++
++const char * cps_env(const char * name) {
++    const char * v = getenv(name);
++    return v && *v ? v : nullptr;
++}
++
++void cps_write_stats_impl(const char * path);
++
++struct cps_init {
++    cps_init() {
++        cps_config & c = cps().cfg;
++        const char * en = cps_env("LLAMA_CPS");
++        c.enabled = en && strcmp(en, "0") != 0;
++        if (!c.enabled) {
++            return;
++        }
++        if (const char * v = cps_env("LLAMA_CPS_FACTOR")) {
++            c.select.factor = (strcmp(v, "inf") == 0) ? INFINITY : strtof(v, nullptr);
++        }
++        if (const char * v = cps_env("LLAMA_CPS_PROTECT"))  { c.select.protect = atoi(v); }
++        if (const char * v = cps_env("LLAMA_CPS_LAMBDA")) {
++            GGML_ASSERT(c.select.factor == 1.0f && "LLAMA_CPS_LAMBDA replaces LLAMA_CPS_FACTOR: set only one");
++            c.additive = true;
++            c.lambda   = strtod(v, nullptr);
++        }
++        if (const char * v = cps_env("LLAMA_CPS_CAPACITY")) { c.capacity = atoi(v); }
++        if (const char * v = cps_env("LLAMA_CPS_POLICY"))   { c.policy = strcmp(v, "lru") == 0 ? CPS_LRU : CPS_LFU; }
++        if (const char * v = cps_env("LLAMA_CPS_LFU_HALVE")) { c.halve = strtoull(v, nullptr, 10); }
++        if (const char * v = cps_env("LLAMA_CPS_SEED"))     { c.seed_full = strcmp(v, "full") == 0; }
++        if (const char * v = cps_env("LLAMA_CPS_SKIP_LAYERS")) {
++            std::string s(v);
++            size_t pos = 0;
++            while (pos < s.size()) {
++                size_t end = s.find(',', pos);
++                if (end == std::string::npos) end = s.size();
++                if (end > pos) c.skip_layers.insert(atoi(s.substr(pos, end - pos).c_str()));
++                pos = end + 1;
++            }
++        }
++        if (const char * v = cps_env("LLAMA_CPS_TRACE")) { c.trace_path = v; }
++        if (const char * v = cps_env("LLAMA_CPS_TRACE_PROBS")) { c.trace_probs = strcmp(v, "0") != 0; }
++        if (const char * v = cps_env("LLAMA_CPS_STATS")) { c.stats_path = v; }
++
++        LLAMA_LOG_INFO("%s: cache-prior study enabled: factor=%g protect=%d capacity=%d policy=%s halve=%" PRIu64 " seed=%s skip=%zu trace=%s\n",
++                __func__, c.select.factor, c.select.protect, c.capacity, c.policy == CPS_LRU ? "lru" : "lfu", c.halve,
++                c.seed_full ? "full" : "cold", c.skip_layers.size(), c.trace_path.empty() ? "-" : c.trace_path.c_str());
++        if (c.additive) {
++            LLAMA_LOG_INFO("%s: additive rule, lambda=%g (the factor above is not used)\n", __func__, c.lambda);
++        }
++
++        if (!c.stats_path.empty()) {
++            atexit([] { cps_write_stats_impl(cps().cfg.stats_path.c_str()); });
++        }
++    }
++};
++
++const cps_init & cps_init_once() {
++    static cps_init init;
++    return init;
++}
++
++void cps_reset_residency(cps_layer & L) {
++    const cps_config & c = cps().cfg;
++    std::fill(L.resident.begin(), L.resident.end(), 0);
++    std::fill(L.freq.begin(),     L.freq.end(),     0);
++    std::fill(L.last_use.begin(), L.last_use.end(), 0);
++    L.n_resident = 0;
++    L.clock      = 0;
++    if (c.seed_full) {
++        for (int i = 0; i < L.capacity; ++i) {
++            L.resident[i] = 1;
++        }
++        L.n_resident = L.capacity;
++    }
++}
++
++void cps_layer_init(cps_layer & L, int n_expert, int k, uint64_t bytes_per_expert) {
++    const cps_config & c = cps().cfg;
++    L.init     = true;
++    L.n_expert = n_expert;
++    L.k        = k;
++    L.bytes_per_expert = bytes_per_expert;
++    L.capacity = c.capacity < 0 ? n_expert : std::min(c.capacity, n_expert);
++    GGML_ASSERT(L.capacity >= k && "LLAMA_CPS_CAPACITY must be at least the number of experts used per token");
++    L.resident.assign(n_expert, 0);
++    L.freq.assign(n_expert, 0);
++    L.last_use.assign(n_expert, 0);
++    L.sel.resize(k);
++    L.orig.resize(k);
++    cps_reset_residency(L);
++}
++
++// demand: the token's selection; ids not in it may be evicted
++int cps_victim(const cps_layer & L, const int32_t * demand, int k) {
++    const cps_config & c = cps().cfg;
++    int best = -1;
++    for (int i = 0; i < L.n_expert; ++i) {
++        if (!L.resident[i]) {
++            continue;
++        }
++        bool in_demand = false;
++        for (int j = 0; j < k; ++j) {
++            if (demand[j] == i) { in_demand = true; break; }
++        }
++        if (in_demand) {
++            continue;
++        }
++        if (best < 0) {
++            best = i;
++            continue;
++        }
++        if (c.policy == CPS_LFU) {
++            if (L.freq[i] < L.freq[best] || (L.freq[i] == L.freq[best] && L.last_use[i] < L.last_use[best])) {
++                best = i;
++            }
++        } else if (L.last_use[i] < L.last_use[best]) {
++            best = i;
++        }
++    }
++    return best;
++}
++
++void cps_touch(cps_layer & L, int id) {
++    const cps_config & c = cps().cfg;
++    L.clock += 1;
++    L.freq[id] += 1;
++    L.last_use[id] = L.clock;
++    if (c.policy == CPS_LFU && c.halve > 0 && L.clock % c.halve == 0) {
++        for (auto & f : L.freq) {
++            f >>= 1;
++        }
++    }
++}
++
++// load missing experts and touch every selected expert once, in increasing id order (MoEspresso decode order)
++// returns the number of misses
++int cps_access(cps_layer & L, const int32_t * sel, int k) {
++    int32_t sorted[256];
++    GGML_ASSERT(k <= 256);
++    std::copy(sel, sel + k, sorted);
++    std::sort(sorted, sorted + k);
++    int n_miss = 0;
++    for (int j = 0; j < k; ++j) {
++        const int id = sorted[j];
++        if (!L.resident[id]) {
++            ++n_miss;
++            if (L.n_resident >= L.capacity) {
++                const int v = cps_victim(L, sorted, k);
++                GGML_ASSERT(v >= 0);
++                L.resident[v] = 0;
++                L.n_resident -= 1;
++            }
++            L.resident[id] = 1;
++            L.n_resident += 1;
++        }
++        cps_touch(L, id);
++    }
++    return n_miss;
++}
++
++void cps_trace_write(cps_state & S, int il, int phase, const cps_select_result & r, int n_miss, const cps_layer & L, const float * p,
++        const float * aff, const float * lbias) {
++    if (!S.trace) {
++        return;
++    }
++    cps_trace_record rec = {};
++    rec.layer   = il;
++    rec.stream  = S.stream;
++    rec.ordinal = (int32_t) L.ordinal;
++    rec.phase   = (uint8_t) phase;
++    rec.biased  = r.biased ? 1 : 0;
++    rec.n_miss  = (uint8_t) n_miss;
++    rec.gap     = r.gap;
++    int16_t ids[512];
++    GGML_ASSERT(2*L.k <= 512);
++    for (int j = 0; j < L.k; ++j) { ids[j]       = (int16_t) L.sel[j]; }
++    for (int j = 0; j < L.k; ++j) { ids[L.k + j] = (int16_t) L.orig[j]; }
++    std::sort(ids, ids + L.k);
++    std::sort(ids + L.k, ids + 2*L.k);
++    fwrite(&rec, sizeof(rec), 1, S.trace);
++    fwrite(ids, sizeof(int16_t), 2*L.k, S.trace);
++    if (S.cfg.trace_probs) {
++        fwrite(p, sizeof(float), L.n_expert, S.trace);
++        if (aff) {
++            fwrite(aff,   sizeof(float), L.n_expert, S.trace);
++            fwrite(lbias, sizeof(float), L.n_expert, S.trace);
++        }
++    }
++}
++
++// ggml custom op: dst [k, n_tokens] I32, src[0] selection scores [n_expert, n_tokens] F32
++void cps_select_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_UNUSED(nth);
++    if (ith != 0) {
++        return;
++    }
++    const ggml_tensor * src = dst->src[0];
++    // sigmoid routers with a load-balancing bias: src[1] affinities [n_expert, n_tokens], src[2] bias [n_expert]
++    const ggml_tensor * src_aff  = dst->src[1];
++    const float *       lbias    = dst->src[2] ? (const float *) dst->src[2]->data : nullptr;
++    const int il       = (int) (intptr_t) userdata;
++    const int n_expert = (int) src->ne[0];
++    const int n_tokens = (int) src->ne[1];
++    const int k        = (int) dst->ne[0];
++
++    cps_state & S = cps();
++    std::lock_guard<std::mutex> lock(S.mtx);
++    GGML_ASSERT(il >= 0 && il < (int) S.layers.size());
++    cps_layer & L = S.layers[il];
++    if (!L.init || L.n_expert != n_expert || L.k != k) {
++        cps_layer_init(L, n_expert, k, L.bytes_per_expert);
++    }
++
++    const bool skip = S.cfg.skip_layers.count(il) > 0;
++
++    if (S.cfg.trace_path.size() && !S.trace) {
++        S.trace = fopen(S.cfg.trace_path.c_str(), "wb");
++        GGML_ASSERT(S.trace);
++        // "CPS1": k; "CPS2": k, n_expert, then every record is followed by its n_expert selection scores;
++        // "CPS3": as CPS2, each record followed by scores, affinities and biases (sigmoid routers with a bias)
++        const uint32_t magic = !S.cfg.trace_probs ? 0x31535043 : src_aff ? 0x33535043 : 0x32535043;
++        const int32_t  kk    = k;
++        fwrite(&magic, sizeof(magic), 1, S.trace);
++        fwrite(&kk,    sizeof(kk),    1, S.trace);
++        if (S.cfg.trace_probs) {
++            const int32_t ne = n_expert;
++            fwrite(&ne, sizeof(ne), 1, S.trace);
++        }
++        S.trace_k = k;
++    }
++
++    for (int t = 0; t < n_tokens; ++t) {
++        const float * p = (const float *) ((const char *) src->data + t*src->nb[1]);
++        const float * aff = src_aff ? (const float *) ((const char *) src_aff->data + t*src_aff->nb[1]) : nullptr;
++        int32_t * out = (int32_t *) ((char *) dst->data + t*dst->nb[1]);
++
++        const bool decode = S.n_prefill >= 0 ? L.ordinal >= S.n_prefill : n_tokens == 1;
++        cps_select_params prm = S.cfg.select;
++        if (S.cfg.additive) {
++            // z + lambda*range on logits ranks as p * exp(lambda*range) on softmax probabilities, and the logit
++            // range is log(max p) - log(min p). Doubles and scalar libm calls only: scripts/replay_check.py
++            // recomputes the factor bit for bit.
++            GGML_ASSERT(!aff && "LLAMA_CPS_LAMBDA is defined for softmax routers only");
++            float pmax = p[0];
++            float pmin = p[0];
++            for (int i = 1; i < n_expert; ++i) {
++                pmax = std::max(pmax, p[i]);
++                pmin = std::min(pmin, p[i]);
++            }
++            pmin = std::max(pmin, FLT_MIN);
++            const double range = std::log((double) pmax) - std::log((double) pmin);
++            L.range_sum += range;
++            L.range_n   += 1;
++            const double mean  = L.range_sum / (double) L.range_n;
++            const double scale = S.cfg.lambda * mean;
++            const double f     = std::exp(scale);
++            prm.factor = f > (double) FLT_MAX ? INFINITY : (float) f; // INFINITY: hard preference
++        }
++        const cps_select_result r = cps_select(p, L.resident.data(), n_expert, k, decode && !skip, prm,
++                L.sel.data(), L.orig.data(), L.scratch, aff, lbias);
++        const int n_miss = cps_access(L, L.sel.data(), k);
++
++        cps_counters & c = L.cnt[decode ? 1 : 0];
++        c.tokens   += 1;
++        c.accesses += k;
++        c.misses   += n_miss;
++        c.hits     += k - n_miss;
++        c.bytes    += (uint64_t) n_miss * L.bytes_per_expert;
++        c.biased   += r.biased ? 1 : 0;
++        c.changed  += r.changed;
++        c.displaced   += r.displaced_mass;
++        c.substituted += r.substituted_mass;
++
++        cps_trace_write(S, il, decode ? 1 : 0, r, n_miss, L, p, aff, lbias);
++
++        std::copy(L.sel.begin(), L.sel.end(), out);
++        L.ordinal += 1;
++    }
++}
++
++void cps_write_stats_impl(const char * path) {
++    cps_state & S = cps();
++    std::lock_guard<std::mutex> lock(S.mtx);
++    if (S.trace) {
++        fflush(S.trace);
++    }
++    FILE * f = fopen(path, "w");
++    if (!f) {
++        LLAMA_LOG_ERROR("%s: cannot write %s\n", __func__, path);
++        return;
++    }
++    const cps_config & c = S.cfg;
++    fprintf(f, "{\n  \"config\": {");
++    if (c.additive) {
++        fprintf(f, "\"lambda\": %.17g, ", c.lambda);
++    }
++    fprintf(f, "\"factor\": %s, \"protect\": %d, \"capacity\": %d, \"policy\": \"%s\", \"halve\": %" PRIu64 ", \"seed\": \"%s\", \"skip_layers\": [",
++            std::isinf(c.select.factor) ? "\"inf\"" : std::to_string(c.select.factor).c_str(),
++            c.select.protect, c.capacity, c.policy == CPS_LRU ? "lru" : "lfu", c.halve, c.seed_full ? "full" : "cold");
++    bool first = true;
++    for (int l : c.skip_layers) {
++        fprintf(f, "%s%d", first ? "" : ", ", l);
++        first = false;
++    }
++    bool consistent = true;
++    const cps_layer * ref = nullptr;
++    for (const auto & L : S.layers) {
++        if (!L.init) {
++            continue; // dense layers have no router
++        }
++        if (!ref) {
++            ref = &L;
++        } else if (L.cnt[0].tokens != ref->cnt[0].tokens || L.cnt[1].tokens != ref->cnt[1].tokens) {
++            consistent = false;
++        }
++    }
++    if (!consistent) {
++        LLAMA_LOG_ERROR("%s: layers routed different numbers of tokens; counters are not comparable\n", __func__);
++    }
++    fprintf(f, "]},\n  \"streams\": %d,\n  \"token_counts_consistent\": %s,\n  \"layers\": [\n", S.stream, consistent ? "true" : "false");
++    bool first_layer = true;
++    for (size_t il = 0; il < S.layers.size(); ++il) {
++        const cps_layer & L = S.layers[il];
++        if (!L.init) {
++            continue;
++        }
++        fprintf(f, "%s    {\"layer\": %zu, \"n_expert\": %d, \"k\": %d, \"capacity\": %d, \"bytes_per_expert\": %" PRIu64,
++                first_layer ? "" : ",\n", il, L.n_expert, L.k, L.capacity, L.bytes_per_expert);
++        first_layer = false;
++        if (c.additive) {
++            fprintf(f, ", \"logit_range_mean\": %.17g", L.range_n ? L.range_sum / (double) L.range_n : 0.0);
++        }
++        const char * names[2] = { "prefill", "decode" };
++        for (int ph = 0; ph < 2; ++ph) {
++            const cps_counters & k = L.cnt[ph];
++            fprintf(f, ", \"%s\": {\"tokens\": %" PRIu64 ", \"accesses\": %" PRIu64 ", \"hits\": %" PRIu64 ", \"misses\": %" PRIu64
++                       ", \"bytes\": %" PRIu64 ", \"biased\": %" PRIu64 ", \"changed\": %" PRIu64 ", \"displaced\": %.9g, \"substituted\": %.9g}",
++                    names[ph], k.tokens, k.accesses, k.hits, k.misses, k.bytes, k.biased, k.changed, k.displaced, k.substituted);
++        }
++        fprintf(f, "}");
++    }
++    fprintf(f, "\n  ]\n}\n");
++    fclose(f);
++}
++
++} // namespace
++
++bool llama_cps_active() {
++    return cps_init_once(), cps().cfg.enabled;
++}
++
++ggml_tensor * llama_cps_build_select(ggml_context * ctx, ggml_tensor * selection_probs, ggml_tensor * affinities, ggml_tensor * exp_probs_b,
++        int64_t n_expert_used, int il, uint64_t bytes_per_expert) {
++    cps_state & S = cps();
++    {
++        std::lock_guard<std::mutex> lock(S.mtx);
++        if ((int) S.layers.size() <= il) {
++            S.layers.resize(il + 1);
++        }
++        S.layers[il].bytes_per_expert = bytes_per_expert;
++    }
++    if (!ggml_is_contiguous(selection_probs)) {
++        selection_probs = ggml_cont(ctx, selection_probs);
++    }
++    GGML_ASSERT(selection_probs->type == GGML_TYPE_F32);
++    if (exp_probs_b == nullptr) {
++        ggml_tensor * args[1] = { selection_probs };
++        return ggml_custom_4d(ctx, GGML_TYPE_I32, n_expert_used, selection_probs->ne[1], 1, 1, args, 1,
++                cps_select_op, 1, (void *) (intptr_t) il);
++    }
++    if (!ggml_is_contiguous(affinities)) {
++        affinities = ggml_cont(ctx, affinities);
++    }
++    GGML_ASSERT(affinities->type == GGML_TYPE_F32 && exp_probs_b->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_are_same_shape(affinities, selection_probs) && ggml_nelements(exp_probs_b) == selection_probs->ne[0]);
++    ggml_tensor * args[3] = { selection_probs, affinities, exp_probs_b };
++    return ggml_custom_4d(ctx, GGML_TYPE_I32, n_expert_used, selection_probs->ne[1], 1, 1, args, 3,
++            cps_select_op, 1, (void *) (intptr_t) il);
++}
++
++bool llama_cps_enabled(void) {
++    return llama_cps_active();
++}
++
++void llama_cps_begin_stream(int32_t n_prefill, bool reset_cache) {
++    cps_init_once();
++    cps_state & S = cps();
++    std::lock_guard<std::mutex> lock(S.mtx);
++    // every layer must have routed every token of the previous stream, otherwise per-layer ordinals do not
++    // correspond to positions (e.g. the last layer skipping rows without requested logits)
++    int64_t seen = -1;
++    for (const auto & L : S.layers) {
++        if (!L.init) {
++            continue;
++        }
++        if (seen < 0) {
++            seen = L.ordinal;
++        } else if (L.ordinal != seen) {
++            GGML_ABORT("LLAMA_CPS: layers routed different numbers of tokens in stream %d (%" PRId64 " vs %" PRId64 "); "
++                       "request outputs for every token", S.stream, seen, L.ordinal);
++        }
++    }
++    S.n_prefill = n_prefill;
++    S.stream   += 1;
++    for (auto & L : S.layers) {
++        L.ordinal = 0;
++        if (reset_cache && L.init) {
++            cps_reset_residency(L);
++        }
++    }
++}
++
++void llama_cps_reset_stats(void) {
++    cps_state & S = cps();
++    std::lock_guard<std::mutex> lock(S.mtx);
++    for (auto & L : S.layers) {
++        L.cnt[0] = cps_counters();
++        L.cnt[1] = cps_counters();
++    }
++}
++
++void llama_cps_write_stats(const char * path) {
++    cps_init_once();
++    cps_write_stats_impl(path);
++}
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index b99370e2d..a15953529 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3,6 +3,7 @@
+ #include "llama-impl.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
++#include "llama-cps-internal.h"
+ #include "llama-batch.h"
+ #include "llama-cparams.h"
+ #include "llama-sampler.h"
+@@ -2356,6 +2357,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+     // select experts
+     ggml_tensor * selected_experts = selected_experts_in;
++    if (selected_experts == nullptr && llama_cps_active()) {
++        // cache-prior study: cache-conditioned selection against a virtual per-layer expert cache
++        GGML_ASSERT(hparams.n_expert_groups <= 1 && "LLAMA_CPS does not support grouped expert selection");
++        uint64_t bytes = 0;
++        for (const ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
++            if (w) {
++                bytes += ggml_nbytes(w);
++            }
++        }
++        // a load-balancing bias is supported for sigmoid routers only: the factor scales the sigmoid affinity
++        GGML_ASSERT((exp_probs_b == nullptr || (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID && arch != LLM_ARCH_LLAMA4 && arch != LLM_ARCH_GROVEMOE))
++                && "LLAMA_CPS supports a selection bias only for sigmoid routers");
++        selected_experts = llama_cps_build_select(ctx0, selection_probs, exp_probs_b ? probs : nullptr, exp_probs_b,
++                n_expert_used, il, bytes / n_expert);
++    }
+     if (selected_experts == nullptr) {
+         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+         cb(selected_experts->src[0], "ffn_moe_argsort", il);
+@@ -2572,6 +2588,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             cur = amax_src1.res;
+         }
+ 
++        if (down_exps->ne[0] > cur->ne[0]) {
++            // cache-prior study: routed down projection stored with a zero-padded input dimension
++            cur = ggml_pad(ctx0, cur, down_exps->ne[0] - cur->ne[0], 0, 0, 0);
++        }
+         experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s, slots); // [n_embd, n_expert_used, n_tokens]
+         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
+         cb(experts, "ffn_moe_down", il);
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 485483ba1..d71c0a021 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -9,6 +9,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cinttypes>
++#include <limits>
+ #include <cstdint>
+ #include <cstring>
+ #include <future>
+@@ -323,7 +324,9 @@ namespace GGUFMeta {
+             case GGUF_TYPE_UINT32:
+             case GGUF_TYPE_INT32:   type_ok = (std::is_same<T,     int32_t>::value) ||
+                                               (std::is_same<T,    uint32_t>::value); break;
+-            case GGUF_TYPE_UINT64:  type_ok = (std::is_same<T,    uint64_t>::value); break;
++            // cache-prior study: a uint64 array is also read into 32-bit integers when every value fits
++            case GGUF_TYPE_UINT64:  type_ok = (std::is_same<T,    uint64_t>::value) || (std::is_same<T, int32_t>::value) ||
++                                              (std::is_same<T,    uint32_t>::value); break;
+             case GGUF_TYPE_FLOAT32: type_ok = (std::is_same<T,       float>::value); break;
+             case GGUF_TYPE_STRING:  type_ok = (std::is_same<T, std::string>::value); break;
+             default:
+@@ -341,6 +344,19 @@ namespace GGUFMeta {
+                 const T value = gguf_get_arr_str(ctx, kid, i);
+                 result.emplace_back(value);
+             }
++        } else if constexpr (std::is_same<T, int32_t>::value || std::is_same<T, uint32_t>::value) {
++            result.resize(arr_info.length);
++            if (arr_info.gt == GGUF_TYPE_UINT64) {
++                const uint64_t * values = (const uint64_t *) arr_info.data;
++                for (size_t i = 0; i < arr_info.length; ++i) {
++                    if (values[i] > (uint64_t) std::numeric_limits<T>::max()) {
++                        throw std::runtime_error(format("%s value %zu does not fit", key.c_str(), i));
++                    }
++                    result[i] = (T) values[i];
++                }
++            } else {
++                result.assign((const T*)arr_info.data, (const T *)arr_info.data + arr_info.length);
++            }
+         } else {
+             result.resize(arr_info.length);
+             result.assign((const T*)arr_info.data, (const T *)arr_info.data + arr_info.length);
+@@ -370,7 +386,9 @@ namespace GGUFMeta {
+             case GGUF_TYPE_UINT32:
+             case GGUF_TYPE_INT32:   type_ok = (std::is_same<T,     int32_t>::value) ||
+                                               (std::is_same<T,    uint32_t>::value); break;
+-            case GGUF_TYPE_UINT64:  type_ok = (std::is_same<T,    uint64_t>::value); break;
++            // cache-prior study: a uint64 array is also read into 32-bit integers when every value fits
++            case GGUF_TYPE_UINT64:  type_ok = (std::is_same<T,    uint64_t>::value) || (std::is_same<T, int32_t>::value) ||
++                                              (std::is_same<T,    uint32_t>::value); break;
+             case GGUF_TYPE_FLOAT32: type_ok = (std::is_same<T,       float>::value); break;
+             case GGUF_TYPE_STRING:  type_ok = (std::is_same<T, std::string>::value); break;
+             default:
+@@ -397,6 +415,18 @@ namespace GGUFMeta {
+                 std::transform(values, values + arr_info.length, result.begin(), [](int8_t x) {
+                     return static_cast<T>(x != 0);
+                 });
++            } else if constexpr (std::is_same<T, int32_t>::value || std::is_same<T, uint32_t>::value) {
++                if (arr_info.gt == GGUF_TYPE_UINT64) {
++                    const uint64_t * values = (const uint64_t *) arr_info.data;
++                    for (size_t i = 0; i < arr_info.length; ++i) {
++                        if (values[i] > (uint64_t) std::numeric_limits<T>::max()) {
++                            throw std::runtime_error(format("%s value %zu does not fit", key.c_str(), i));
++                        }
++                        result[i] = (T) values[i];
++                    }
++                } else {
++                    std::copy((const T*)arr_info.data, (const T *)arr_info.data + arr_info.length, result.begin());
++                }
+             } else {
+                 std::copy((const T*)arr_info.data, (const T *)arr_info.data + arr_info.length, result.begin());
+             }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index c543edf0a..b2d2f83f7 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -28,7 +28,11 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+ 
+-    ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
++    // cache-prior study: GGUFs written for other engines may omit the sections; for text-only input every section
++    // sees the same position, so they do not change the result. Default to the released config's [11, 11, 10].
++    if (!ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false)) {
++        hparams.rope_sections = { 11, 11, 10, 0 };
++    }
+ 
+     ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+     ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+@@ -293,7 +297,15 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+         }
+ 
+         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
+-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
++        // cache-prior study: accept routed down projections whose input dimension is zero-padded to a multiple of
++        // 256 (640 -> 768) so that K- and I-quants apply; the graph pads the activations to match
++        int64_t n_ff_exp_down = n_ff_exp;
++        if (const ggml_tensor * meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il).str().c_str())) {
++            if (meta->ne[0] == GGML_PAD(n_ff_exp, 256)) {
++                n_ff_exp_down = meta->ne[0];
++            }
++        }
++        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp_down, n_embd, n_expert }, flags);
+         create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+ 
+         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+index 6a6592c7b..928afe89f 100644
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -20,6 +20,8 @@ else()
+     add_subdirectory(llama-bench)
+     add_subdirectory(completion)
+     add_subdirectory(perplexity)
++    add_subdirectory(cps-generate)
++    add_subdirectory(cps-replay)
+     add_subdirectory(quantize)
+     if (LLAMA_BUILD_SERVER)
+         add_subdirectory(ui)
+diff --git a/tools/cps-generate/CMakeLists.txt b/tools/cps-generate/CMakeLists.txt
+new file mode 100644
+index 000000000..48372f3aa
+--- /dev/null
++++ b/tools/cps-generate/CMakeLists.txt
+@@ -0,0 +1,11 @@
++# cache-prior study: greedy batch-1 generation from token-ID prompts, one instrument stream per prompt
++
++set(TARGET llama-cps-generate)
++
++add_executable(${TARGET} cps-generate.cpp)
++target_link_libraries(${TARGET} PRIVATE llama ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
++
++if(LLAMA_TOOLS_INSTALL)
++    install(TARGETS ${TARGET} RUNTIME)
++endif()
+diff --git a/tools/cps-generate/cps-generate.cpp b/tools/cps-generate/cps-generate.cpp
+new file mode 100644
+index 000000000..f8d30268d
+--- /dev/null
++++ b/tools/cps-generate/cps-generate.cpp
+@@ -0,0 +1,306 @@
++// cache-prior study: greedy batch-1 generation from token-ID prompts, one instrument stream per prompt.
++//
++// Input: a text file with one prompt per line, "<id>\t<token> <token> ...". Prompts are rendered and tokenised by the
++// caller; this tool does no templating.
++// Output: JSONL appended per prompt (resumable: ids already in the output are skipped):
++//   {"id", "n_prompt", "n_gen", "stop": "eog"|"cap", "eog_token", "tokens": [...], "ms_prompt", "ms_gen"}
++// --top2 (diagnostic) adds "top2": per step [id1, logit1, id2, logit2], the first from the prompt's last logits.
++// With the instrument on (LLAMA_CPS=1), every prompt starts a stream whose first n_prompt tokens are prefill
++// (llama_cps_begin_stream), with a cold cache unless LLAMA_CPS_RESET=0. Every prompt token's output is requested, so
++// that every layer routes every prompt token: otherwise the last layer routes only the token whose logits are
++// needed, and the instrument would count it as a decode token. Per-prompt counters go to <stats-dir>/<id>.json.
++
++#include "llama.h"
++#include "llama-cps.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <set>
++#include <sstream>
++#include <string>
++#include <vector>
++
++struct prompt_row {
++    std::string              id;
++    std::vector<llama_token> tokens;
++};
++
++static void usage(const char * argv0) {
++    fprintf(stderr,
++            "usage: %s -m model.gguf -p prompts.tsv -o out.jsonl --max-gen N [--stats-dir DIR] [-c N_CTX] [-ngl N]\n"
++            "          [--stop id,id,...] [--limit N] [--top2]\n", argv0);
++}
++
++static std::vector<prompt_row> read_prompts(const std::string & path) {
++    std::vector<prompt_row> rows;
++    std::ifstream f(path);
++    if (!f) {
++        fprintf(stderr, "cannot read %s\n", path.c_str());
++        exit(1);
++    }
++    std::string line;
++    while (std::getline(f, line)) {
++        if (line.empty()) {
++            continue;
++        }
++        const size_t tab = line.find('\t');
++        if (tab == std::string::npos || tab == 0) {
++            fprintf(stderr, "bad prompt line: %.80s\n", line.c_str());
++            exit(1);
++        }
++        prompt_row r;
++        r.id = line.substr(0, tab);
++        std::istringstream ss(line.substr(tab + 1));
++        long t;
++        while (ss >> t) {
++            r.tokens.push_back((llama_token) t);
++        }
++        if (r.tokens.empty()) {
++            fprintf(stderr, "empty prompt: %s\n", r.id.c_str());
++            exit(1);
++        }
++        rows.push_back(std::move(r));
++    }
++    return rows;
++}
++
++// ids already written (a line counts only if it is complete, i.e. ends with '}')
++static std::set<std::string> done_ids(const std::string & path) {
++    std::set<std::string> done;
++    std::ifstream f(path);
++    std::string line;
++    while (std::getline(f, line)) {
++        const std::string key = "{\"id\": \"";
++        if (line.rfind(key, 0) != 0 || line.empty() || line.back() != '}') {
++            continue;
++        }
++        const size_t end = line.find('"', key.size());
++        if (end != std::string::npos) {
++            done.insert(line.substr(key.size(), end - key.size()));
++        }
++    }
++    return done;
++}
++
++static llama_token argmax(const float * logits, int n_vocab) {
++    int best = 0;
++    for (int i = 1; i < n_vocab; ++i) {
++        if (logits[i] > logits[best]) {
++            best = i; // ties keep the lowest id
++        }
++    }
++    return best;
++}
++
++// diagnostic: the two largest logits, as "[id1, logit1, id2, logit2]"
++static std::string top2(const float * logits, int n_vocab, llama_token best) {
++    int second = best == 0 ? 1 : 0;
++    for (int i = 0; i < n_vocab; ++i) {
++        if (i != best && logits[i] > logits[second]) {
++            second = i;
++        }
++    }
++    char buf[96];
++    snprintf(buf, sizeof(buf), "[%d, %.6f, %d, %.6f]", best, logits[best], second, logits[second]);
++    return buf;
++}
++
++int main(int argc, char ** argv) {
++    std::string model_path, prompts_path, out_path, stats_dir;
++    int n_ctx = 4096, ngl = 99, max_gen = -1, limit = -1;
++    bool want_top2 = false;
++    std::set<llama_token> stop;
++    for (int i = 1; i < argc; ++i) {
++        const std::string a = argv[i];
++        auto next = [&]() -> const char * {
++            if (i + 1 >= argc) {
++                usage(argv[0]);
++                exit(1);
++            }
++            return argv[++i];
++        };
++        if (a == "-m") { model_path = next(); }
++        else if (a == "-p") { prompts_path = next(); }
++        else if (a == "-o") { out_path = next(); }
++        else if (a == "--stats-dir") { stats_dir = next(); }
++        else if (a == "-c") { n_ctx = atoi(next()); }
++        else if (a == "-ngl") { ngl = atoi(next()); }
++        else if (a == "--max-gen") { max_gen = atoi(next()); }
++        else if (a == "--limit") { limit = atoi(next()); }
++        else if (a == "--top2") { want_top2 = true; }
++        else if (a == "--stop") {
++            std::stringstream ss(next());
++            std::string t;
++            while (std::getline(ss, t, ',')) {
++                stop.insert((llama_token) atoi(t.c_str()));
++            }
++        } else {
++            usage(argv[0]);
++            return 1;
++        }
++    }
++    if (model_path.empty() || prompts_path.empty() || out_path.empty() || max_gen <= 0) {
++        usage(argv[0]);
++        return 1;
++    }
++
++    std::vector<prompt_row> prompts = read_prompts(prompts_path);
++    if (limit > 0 && (size_t) limit < prompts.size()) {
++        prompts.resize(limit);
++    }
++    const std::set<std::string> done = done_ids(out_path);
++    size_t max_prompt = 0;
++    for (const auto & p : prompts) {
++        max_prompt = std::max(max_prompt, p.tokens.size());
++    }
++    if ((int) max_prompt + max_gen > n_ctx) {
++        fprintf(stderr, "longest prompt %zu + max-gen %d exceeds the context %d\n", max_prompt, max_gen, n_ctx);
++        return 1;
++    }
++
++    const bool cps = llama_cps_enabled();
++    const char * reset_env = getenv("LLAMA_CPS_RESET");
++    const bool cps_reset = !(reset_env && strcmp(reset_env, "0") == 0);
++    if (cps && stats_dir.empty()) {
++        fprintf(stderr, "the instrument is on: --stats-dir is required\n");
++        return 1;
++    }
++
++    llama_backend_init();
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = ngl;
++    llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
++    if (!model) {
++        fprintf(stderr, "unable to load %s\n", model_path.c_str());
++        return 1;
++    }
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++
++    llama_context_params cparams = llama_context_default_params();
++    cparams.n_ctx    = n_ctx;
++    // one ubatch per prompt, the same size whatever the prompt file (prompts are shorter than this)
++    const int n_ub = 1024;
++    if ((int) max_prompt > n_ub) {
++        fprintf(stderr, "longest prompt %zu exceeds the ubatch %d\n", max_prompt, n_ub);
++        return 1;
++    }
++    cparams.n_batch  = n_ub;
++    cparams.n_ubatch = n_ub;
++    cparams.no_perf  = false;
++    llama_context * ctx = llama_init_from_model(model, cparams);
++    if (!ctx) {
++        fprintf(stderr, "unable to create the context\n");
++        return 1;
++    }
++    llama_batch_ext * batch = llama_batch_ext_init(ctx);
++
++    FILE * out = fopen(out_path.c_str(), "a");
++    if (!out) {
++        fprintf(stderr, "cannot append to %s\n", out_path.c_str());
++        return 1;
++    }
++
++    int n_run = 0;
++    for (const auto & p : prompts) {
++        if (done.count(p.id)) {
++            continue;
++        }
++        const int n_prompt = (int) p.tokens.size();
++        llama_memory_clear(llama_get_memory(ctx), true);
++        if (cps) {
++            llama_cps_reset_stats();
++            llama_cps_begin_stream(n_prompt, cps_reset);
++        }
++
++        // prompt: every token outputs logits, so every layer routes every token
++        const auto t0 = std::chrono::steady_clock::now();
++        llama_batch_ext_clear(batch);
++        for (int i = 0; i < n_prompt; ++i) {
++            const int32_t idx = llama_batch_ext_add_token(batch, 0, p.tokens[i]);
++            const llama_pos pos = i;
++            llama_batch_ext_set_pos(batch, idx, &pos);
++            llama_batch_ext_set_output_logits(batch, idx, true);
++        }
++        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) {
++            fprintf(stderr, "%s: prompt decode failed\n", p.id.c_str());
++            return 1;
++        }
++        std::vector<std::string> top2s;
++        llama_token tok = argmax(llama_get_logits_ith(ctx, -1), n_vocab);
++        if (want_top2) {
++            top2s.push_back(top2(llama_get_logits_ith(ctx, -1), n_vocab, tok));
++        }
++        const auto t1 = std::chrono::steady_clock::now();
++
++        std::vector<llama_token> gen;
++        const char * reason = "cap";
++        llama_token eog = -1;
++        while (true) {
++            if (stop.count(tok) || llama_vocab_is_eog(vocab, tok)) {
++                reason = "eog";
++                eog = tok;
++                break;
++            }
++            gen.push_back(tok);
++            if ((int) gen.size() >= max_gen) {
++                break;
++            }
++            llama_batch_ext_clear(batch);
++            const int32_t idx = llama_batch_ext_add_token(batch, 0, tok);
++            const llama_pos pos = n_prompt + (llama_pos) gen.size() - 1;
++            llama_batch_ext_set_pos(batch, idx, &pos);
++            llama_batch_ext_set_output_logits(batch, idx, true);
++            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) {
++                fprintf(stderr, "%s: decode failed at %zu\n", p.id.c_str(), gen.size());
++                return 1;
++            }
++            tok = argmax(llama_get_logits_ith(ctx, -1), n_vocab);
++            if (want_top2) {
++                top2s.push_back(top2(llama_get_logits_ith(ctx, -1), n_vocab, tok));
++            }
++        }
++        const auto t2 = std::chrono::steady_clock::now();
++
++        if (cps) {
++            const std::string sp = stats_dir + "/" + p.id + ".json";
++            llama_cps_write_stats(sp.c_str());
++        }
++        const double ms_prompt = std::chrono::duration<double, std::milli>(t1 - t0).count();
++        const double ms_gen    = std::chrono::duration<double, std::milli>(t2 - t1).count();
++        std::string line = "{\"id\": \"" + p.id + "\", \"n_prompt\": " + std::to_string(n_prompt) +
++                           ", \"n_gen\": " + std::to_string(gen.size()) + ", \"stop\": \"" + reason +
++                           "\", \"eog_token\": " + std::to_string(eog) + ", \"tokens\": [";
++        for (size_t i = 0; i < gen.size(); ++i) {
++            line += (i ? ", " : "") + std::to_string(gen[i]);
++        }
++        line += "]";
++        if (want_top2) {
++            line += ", \"top2\": [";
++            for (size_t i = 0; i < top2s.size(); ++i) {
++                line += (i ? ", " : "") + top2s[i];
++            }
++            line += "]";
++        }
++        char tail[96];
++        snprintf(tail, sizeof(tail), ", \"ms_prompt\": %.1f, \"ms_gen\": %.1f}\n", ms_prompt, ms_gen);
++        line += tail;
++        fputs(line.c_str(), out);
++        fflush(out);
++        ++n_run;
++        fprintf(stderr, "%s: %d prompt, %zu generated (%s), %.1f tok/s\n", p.id.c_str(), n_prompt, gen.size(), reason,
++                gen.size() / std::max(1e-3, ms_gen / 1000.0));
++    }
++    fclose(out);
++    fprintf(stderr, "done: %d prompts run, %zu skipped as already written\n", n_run, done.size());
++
++    llama_batch_ext_free(batch);
++    llama_free(ctx);
++    llama_model_free(model);
++    llama_backend_free();
++    return 0;
++}
+diff --git a/tools/cps-replay/CMakeLists.txt b/tools/cps-replay/CMakeLists.txt
+new file mode 100644
+index 000000000..884cba75d
+--- /dev/null
++++ b/tools/cps-replay/CMakeLists.txt
+@@ -0,0 +1,11 @@
++# cache-prior study: forced-token replay on llama-cps-generate's path, logits of every step written out
++
++set(TARGET llama-cps-replay)
++
++add_executable(${TARGET} cps-replay.cpp)
++target_link_libraries(${TARGET} PRIVATE llama ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
++
++if(LLAMA_TOOLS_INSTALL)
++    install(TARGETS ${TARGET} RUNTIME)
++endif()
+diff --git a/tools/cps-replay/cps-replay.cpp b/tools/cps-replay/cps-replay.cpp
+new file mode 100644
+index 000000000..2462bedfb
+--- /dev/null
++++ b/tools/cps-replay/cps-replay.cpp
+@@ -0,0 +1,251 @@
++// cache-prior study: forced-token replay on llama-cps-generate's path, with the logits of every step written out.
++//
++// Input: a text file with one sequence per line, "<id>\t<prompt tokens>\t<forced tokens>" (space-separated token
++// IDs; the forced list may be empty). The prompt is processed as llama-cps-generate processes it (one batch, every
++// output requested, one instrument stream per sequence with the prompt as prefill). Then each forced token is fed
++// where llama-cps-generate feeds its argmax, one per step. Replaying a sequence that llama-cps-generate wrote
++// therefore repeats its computation; the argmax of every row is recorded so that the caller can check it.
++// Output:
++//   -o:       JSONL per sequence: {"id", "n_prompt", "n_forced", "argmax": [...]}, one argmax per logits row;
++//   --logits: after the header "CPSL" + int32 n_vocab, float32[n_vocab] per row: the prompt's last logits, then
++//             the logits after every forced token (n_forced + 1 rows per sequence, in input order). May be a FIFO.
++// With the instrument on (LLAMA_CPS=1), per-sequence counters go to <stats-dir>/<id>.json.
++
++#include "llama.h"
++#include "llama-cps.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++struct sequence_row {
++    std::string              id;
++    std::vector<llama_token> prompt;
++    std::vector<llama_token> forced;
++};
++
++static void usage(const char * argv0) {
++    fprintf(stderr,
++            "usage: %s -m model.gguf -s sequences.tsv -o out.jsonl --logits PATH [--stats-dir DIR] [-c N_CTX]\n"
++            "          [-ngl N]\n", argv0);
++}
++
++static std::vector<llama_token> parse_tokens(const std::string & s) {
++    std::vector<llama_token> tokens;
++    std::istringstream ss(s);
++    long t;
++    while (ss >> t) {
++        tokens.push_back((llama_token) t);
++    }
++    return tokens;
++}
++
++static std::vector<sequence_row> read_sequences(const std::string & path) {
++    std::vector<sequence_row> rows;
++    std::ifstream f(path);
++    if (!f) {
++        fprintf(stderr, "cannot read %s\n", path.c_str());
++        exit(1);
++    }
++    std::string line;
++    while (std::getline(f, line)) {
++        if (line.empty()) {
++            continue;
++        }
++        const size_t tab1 = line.find('\t');
++        const size_t tab2 = tab1 == std::string::npos ? tab1 : line.find('\t', tab1 + 1);
++        if (tab1 == std::string::npos || tab1 == 0 || tab2 == std::string::npos) {
++            fprintf(stderr, "bad sequence line: %.80s\n", line.c_str());
++            exit(1);
++        }
++        sequence_row r;
++        r.id     = line.substr(0, tab1);
++        r.prompt = parse_tokens(line.substr(tab1 + 1, tab2 - tab1 - 1));
++        r.forced = parse_tokens(line.substr(tab2 + 1));
++        if (r.prompt.empty()) {
++            fprintf(stderr, "empty prompt: %s\n", r.id.c_str());
++            exit(1);
++        }
++        rows.push_back(std::move(r));
++    }
++    return rows;
++}
++
++static llama_token argmax(const float * logits, int n_vocab) {
++    int best = 0;
++    for (int i = 1; i < n_vocab; ++i) {
++        if (logits[i] > logits[best]) {
++            best = i; // ties keep the lowest id
++        }
++    }
++    return best;
++}
++
++int main(int argc, char ** argv) {
++    std::string model_path, seq_path, out_path, logits_path, stats_dir;
++    int n_ctx = 4096, ngl = 99;
++    for (int i = 1; i < argc; ++i) {
++        const std::string a = argv[i];
++        auto next = [&]() -> const char * {
++            if (i + 1 >= argc) {
++                usage(argv[0]);
++                exit(1);
++            }
++            return argv[++i];
++        };
++        if (a == "-m") { model_path = next(); }
++        else if (a == "-s") { seq_path = next(); }
++        else if (a == "-o") { out_path = next(); }
++        else if (a == "--logits") { logits_path = next(); }
++        else if (a == "--stats-dir") { stats_dir = next(); }
++        else if (a == "-c") { n_ctx = atoi(next()); }
++        else if (a == "-ngl") { ngl = atoi(next()); }
++        else {
++            usage(argv[0]);
++            return 1;
++        }
++    }
++    if (model_path.empty() || seq_path.empty() || out_path.empty() || logits_path.empty()) {
++        usage(argv[0]);
++        return 1;
++    }
++
++    const std::vector<sequence_row> seqs = read_sequences(seq_path);
++    size_t max_prompt = 0, max_len = 0;
++    for (const auto & s : seqs) {
++        max_prompt = std::max(max_prompt, s.prompt.size());
++        max_len    = std::max(max_len, s.prompt.size() + s.forced.size());
++    }
++    if ((int) max_len > n_ctx) {
++        fprintf(stderr, "longest sequence %zu exceeds the context %d\n", max_len, n_ctx);
++        return 1;
++    }
++
++    const bool cps = llama_cps_enabled();
++    const char * reset_env = getenv("LLAMA_CPS_RESET");
++    const bool cps_reset = !(reset_env && strcmp(reset_env, "0") == 0);
++    if (cps && stats_dir.empty()) {
++        fprintf(stderr, "the instrument is on: --stats-dir is required\n");
++        return 1;
++    }
++
++    llama_backend_init();
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = ngl;
++    llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
++    if (!model) {
++        fprintf(stderr, "unable to load %s\n", model_path.c_str());
++        return 1;
++    }
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++
++    llama_context_params cparams = llama_context_default_params();
++    cparams.n_ctx    = n_ctx;
++    // the same ubatch as llama-cps-generate: one ubatch per prompt
++    const int n_ub = 1024;
++    if ((int) max_prompt > n_ub) {
++        fprintf(stderr, "longest prompt %zu exceeds the ubatch %d\n", max_prompt, n_ub);
++        return 1;
++    }
++    cparams.n_batch  = n_ub;
++    cparams.n_ubatch = n_ub;
++    cparams.no_perf  = false;
++    llama_context * ctx = llama_init_from_model(model, cparams);
++    if (!ctx) {
++        fprintf(stderr, "unable to create the context\n");
++        return 1;
++    }
++    llama_batch_ext * batch = llama_batch_ext_init(ctx);
++
++    FILE * out = fopen(out_path.c_str(), "w");
++    if (!out) {
++        fprintf(stderr, "cannot write %s\n", out_path.c_str());
++        return 1;
++    }
++    FILE * dump = fopen(logits_path.c_str(), "wb");
++    if (!dump) {
++        fprintf(stderr, "cannot write %s\n", logits_path.c_str());
++        return 1;
++    }
++    const int32_t n_vocab_header = n_vocab;
++    fwrite("CPSL", 1, 4, dump);
++    fwrite(&n_vocab_header, sizeof(n_vocab_header), 1, dump);
++
++    size_t n_rows = 0;
++    for (const auto & s : seqs) {
++        const int n_prompt = (int) s.prompt.size();
++        llama_memory_clear(llama_get_memory(ctx), true);
++        if (cps) {
++            llama_cps_reset_stats();
++            llama_cps_begin_stream(n_prompt, cps_reset);
++        }
++
++        std::vector<llama_token> best;
++        auto emit = [&]() {
++            const float * logits = llama_get_logits_ith(ctx, -1);
++            best.push_back(argmax(logits, n_vocab));
++            if (fwrite(logits, sizeof(float), n_vocab, dump) != (size_t) n_vocab) {
++                fprintf(stderr, "%s: cannot write the logits\n", s.id.c_str());
++                exit(1);
++            }
++        };
++
++        // prompt: every token outputs logits, so every layer routes every token
++        llama_batch_ext_clear(batch);
++        for (int i = 0; i < n_prompt; ++i) {
++            const int32_t idx = llama_batch_ext_add_token(batch, 0, s.prompt[i]);
++            const llama_pos pos = i;
++            llama_batch_ext_set_pos(batch, idx, &pos);
++            llama_batch_ext_set_output_logits(batch, idx, true);
++        }
++        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) {
++            fprintf(stderr, "%s: prompt decode failed\n", s.id.c_str());
++            return 1;
++        }
++        emit();
++
++        for (size_t k = 0; k < s.forced.size(); ++k) {
++            llama_batch_ext_clear(batch);
++            const int32_t idx = llama_batch_ext_add_token(batch, 0, s.forced[k]);
++            const llama_pos pos = n_prompt + (llama_pos) k;
++            llama_batch_ext_set_pos(batch, idx, &pos);
++            llama_batch_ext_set_output_logits(batch, idx, true);
++            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) {
++                fprintf(stderr, "%s: decode failed at %zu\n", s.id.c_str(), k);
++                return 1;
++            }
++            emit();
++        }
++        fflush(dump);
++
++        if (cps) {
++            const std::string sp = stats_dir + "/" + s.id + ".json";
++            llama_cps_write_stats(sp.c_str());
++        }
++        std::string line = "{\"id\": \"" + s.id + "\", \"n_prompt\": " + std::to_string(n_prompt) +
++                           ", \"n_forced\": " + std::to_string(s.forced.size()) + ", \"argmax\": [";
++        for (size_t i = 0; i < best.size(); ++i) {
++            line += (i ? ", " : "") + std::to_string(best[i]);
++        }
++        line += "]}\n";
++        fputs(line.c_str(), out);
++        fflush(out);
++        n_rows += best.size();
++        fprintf(stderr, "%s: %d prompt, %zu forced\n", s.id.c_str(), n_prompt, s.forced.size());
++    }
++    fclose(dump);
++    fclose(out);
++    fprintf(stderr, "done: %zu sequences, %zu rows\n", seqs.size(), n_rows);
++
++    llama_batch_ext_free(batch);
++    llama_free(ctx);
++    llama_model_free(model);
++    llama_backend_free();
++    return 0;
++}
+diff --git a/tools/perplexity/perplexity.cpp b/tools/perplexity/perplexity.cpp
+index 601361acd..5ba8a3fcf 100644
+--- a/tools/perplexity/perplexity.cpp
++++ b/tools/perplexity/perplexity.cpp
+@@ -3,6 +3,7 @@
+ #include "fit.h"
+ #include "log.h"
+ #include "llama.h"
++#include "llama-cps.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -470,7 +471,24 @@ static results_perplexity perplexity(llama_context * ctx, const common_params &
+     auto tim1 = std::chrono::high_resolution_clock::now();
+     LOG_INF("%s: tokenizing the input ..\n", __func__);
+ 
+-    std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, true);
++    std::vector<llama_token> tokens;
++    if (const char * tf = getenv("LLAMA_CPS_TOKENS")) {
++        // cache-prior study: an exact token stream (int32, little-endian) instead of tokenizing -f, so that every
++        // chunk is one recorded window
++        std::ifstream in(tf, std::ios::binary | std::ios::ate);
++        if (!in) {
++            LOG_ERR("%s: cannot open LLAMA_CPS_TOKENS=%s\n", __func__, tf);
++            return {};
++        }
++        const size_t n_bytes = (size_t) in.tellg();
++        GGML_ASSERT(n_bytes % sizeof(int32_t) == 0);
++        tokens.resize(n_bytes / sizeof(int32_t));
++        in.seekg(0);
++        in.read((char *) tokens.data(), n_bytes);
++        LOG_INF("%s: read %zu tokens from LLAMA_CPS_TOKENS=%s (-f is ignored)\n", __func__, tokens.size(), tf);
++    } else {
++        tokens = common_tokenize(ctx, params.prompt, true);
++    }
+ 
+     auto tim2 = std::chrono::high_resolution_clock::now();
+     LOG_INF("%s: tokenization took %g ms\n",__func__,1e-3*std::chrono::duration_cast<std::chrono::microseconds>(tim2-tim1).count());
+@@ -537,7 +555,24 @@ static results_perplexity perplexity(llama_context * ctx, const common_params &
+     // Example, we have a context window of 512, we will compute perplexity for each of the
+     // last 256 tokens.  Then, we split the input up into context window size chunks to
+     // process the entire prompt.
+-    const int first = n_ctx/2;
++    int first = n_ctx/2;
++    if (const char * v = getenv("LLAMA_CPS_FIRST")) {
++        // cache-prior study: start of the scored (decode) part of every chunk; the rows written to the logits file
++        // are then first .. n_ctx-2, which its reader must be told
++        first = atoi(v);
++        GGML_ASSERT(first > 0 && first < n_ctx - 1);
++        LOG_INF("%s: LLAMA_CPS_FIRST=%d: positions 0..%d are prefill, %d..%d are scored\n", __func__, first, first - 1, first, n_ctx - 2);
++    }
++
++    // cache-prior study: as in kl_divergence(), every chunk is one stream whose first half is prefill and whose
++    // scored half is decode, so that a biased run can also write its log-probabilities (--kl-divergence-base)
++    const bool cps = llama_cps_enabled();
++    const char * cps_reset_env = getenv("LLAMA_CPS_RESET");
++    const bool cps_reset = !(cps_reset_env && strcmp(cps_reset_env, "0") == 0);
++    if (cps && (n_seq != 1 || num_batches != 1)) {
++        LOG_ERR("%s: LLAMA_CPS requires one chunk per batch (use -b %d)\n", __func__, n_ctx);
++        return {tokens, -1, logit_history, prob_history};
++    }
+ 
+     for (int i = 0; i < n_chunk; i += n_seq) {
+         const int start =     i * n_ctx;
+@@ -549,6 +584,9 @@ static results_perplexity perplexity(llama_context * ctx, const common_params &
+ 
+         // clear the KV cache
+         llama_memory_clear(llama_get_memory(ctx), true);
++        if (cps) {
++            llama_cps_begin_stream(first, cps_reset);
++        }
+ 
+         for (int j = 0; j < num_batches; ++j) {
+             const int batch_start = start + j * n_batch;
+@@ -570,7 +608,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params &
+ 
+                 for (int k = 0; k < batch_size; ++k) {
+                     const llama_pos pos = j*n_batch + k;
+-                    const bool need_logits = pos >= first;
++                    const bool need_logits = cps || pos >= first;
+                     batch.add(tokens[seq_start + k], pos, seq, need_logits);
+                     n_outputs += need_logits;
+                 }
+@@ -650,6 +688,12 @@ static results_perplexity perplexity(llama_context * ctx, const common_params &
+     }
+ 
+ 
++    if (cps) {
++        if (const char * stats = getenv("LLAMA_CPS_STATS"); stats && *stats) {
++            llama_cps_write_stats(stats);
++        }
++    }
++
+     return {tokens, ppl, logit_history, prob_history};
+ }
+ 
+@@ -1770,6 +1814,22 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+     auto p_diff_ptr = p_diff_values.data();
+ 
+     const int first = n_ctx/2;
++    if (getenv("LLAMA_CPS_FIRST") || getenv("LLAMA_CPS_TOKENS")) {
++        LOG_ERR("%s: LLAMA_CPS_FIRST and LLAMA_CPS_TOKENS are only supported when writing a base file\n", __func__);
++        return;
++    }
++
++    // cache-prior study: every chunk is one stream, the first half is prefill and the scored half is decode
++    const bool cps = llama_cps_enabled();
++    const char * cps_reset_env = getenv("LLAMA_CPS_RESET");
++    const bool cps_reset = !(cps_reset_env && strcmp(cps_reset_env, "0") == 0);
++    if (cps && (n_seq != 1 || num_batches != 1)) {
++        LOG_ERR("%s: LLAMA_CPS requires one chunk per batch (use -b %u)\n", __func__, n_ctx);
++        return;
++    }
++    // per-chunk sums for paired, document-level statistics
++    std::vector<double> chunk_kld, chunk_nll, chunk_nll_base;
++    std::vector<size_t> chunk_same_top, chunk_count;
+ 
+     for (int i = 0; i < n_chunk; i += n_seq) {
+         const int start =     i * n_ctx;
+@@ -1782,6 +1842,10 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+         // clear the KV cache
+         llama_memory_clear(llama_get_memory(ctx), true);
+ 
++        if (cps) {
++            llama_cps_begin_stream(first, cps_reset);
++        }
++
+         for (int j = 0; j < num_batches; ++j) {
+             const int batch_start = start + j * n_batch;
+             const int batch_size  = std::min(end - batch_start, n_batch);
+@@ -1802,7 +1866,9 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+ 
+                 for (int k = 0; k < batch_size; ++k) {
+                     const int pos = j*n_batch + k;
+-                    const bool need_logits = pos >= first;
++                    // the last layer only processes rows that produce logits; the cache-prior instrument needs
++                    // every layer to route every token, so it requests logits for all positions
++                    const bool need_logits = cps || pos >= first;
+                     batch.add(tokens[seq_start + k], pos, seq, need_logits);
+                     n_outputs += need_logits;
+                 }
+@@ -1846,8 +1912,14 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+ 
+             const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
+ 
++            const kl_divergence_result kld_before = kld;
+             process_logits(n_vocab, all_logits, tokens.data() + start + seq*n_ctx + first, n_ctx - 1 - first,
+                     workers, log_probs_uint16, kld, kld_ptr, p_diff_ptr);
++            chunk_kld.push_back(kld.sum_kld - kld_before.sum_kld);
++            chunk_nll.push_back(kld.sum_nll - kld_before.sum_nll);
++            chunk_nll_base.push_back(kld.sum_nll_base - kld_before.sum_nll_base);
++            chunk_same_top.push_back(kld.n_same_top - kld_before.n_same_top);
++            chunk_count.push_back(kld.count - kld_before.count);
+             p_diff_ptr += n_ctx - 1 - first;
+             kld_ptr    += n_ctx - 1 - first;
+ 
+@@ -1884,6 +1956,30 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+ 
+     LOG("\n");
+ 
++    if (const char * dump = getenv("LLAMA_CPS_KLD_DUMP"); dump && *dump) {
++        // per-chunk sums as JSON, per-token KLD in evaluation order as raw float32
++        FILE * f = fopen(dump, "w");
++        if (f) {
++            fprintf(f, "{\"n_ctx\": %u, \"first\": %d, \"chunks\": [", n_ctx, first);
++            for (size_t c = 0; c < chunk_count.size(); ++c) {
++                fprintf(f, "%s\n  [%zu, %.12g, %.12g, %.12g, %zu]", c ? "," : "", chunk_count[c], chunk_kld[c], chunk_nll[c],
++                        chunk_nll_base[c], chunk_same_top[c]);
++            }
++            fprintf(f, "\n], \"fields\": [\"count\", \"sum_kld\", \"sum_nll\", \"sum_nll_base\", \"n_same_top\"]}\n");
++            fclose(f);
++        }
++        const std::string tok_path = std::string(dump) + ".kld.f32";
++        if (FILE * g = fopen(tok_path.c_str(), "wb")) {
++            fwrite(kld_values.data(), sizeof(float), size_t(kld_ptr - kld_values.data()), g);
++            fclose(g);
++        }
++    }
++    if (cps) {
++        if (const char * stats = getenv("LLAMA_CPS_STATS"); stats && *stats) {
++            llama_cps_write_stats(stats);
++        }
++    }
++
+     if (kld.count < 100) return; // we do not wish to do statistics on so few values
+ 
+     std::sort(kld_values.begin(), kld_values.end());
